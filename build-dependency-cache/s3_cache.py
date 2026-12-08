@@ -4,7 +4,7 @@ uv's cache (the packages a project's `uv sync` downloaded).
 
 The archive for a build lives at $S3_CACHE_URL/<repository>[/<scope>]/<key>.tar.zst for sbt, at
 $S3_CACHE_URL/<repository>/mise-tools/<tools hash>/<key>.tar.zst for mise, and at
-$S3_CACHE_URL/<repository>/uv/<project>/<key>.tar.zst for uv, where the key hashes the files the kind names, and
+$S3_CACHE_URL/<repository>/uv-v2/<project>/<key>.tar.zst for uv, where the key hashes the files the kind names, and
 latest beside it names the key main saved last. A scope gives a set of jobs, such as one aggregate's, archives of
 their own. Archives expire with the bucket's lifecycle rule; the first push to main after that saves the key again.
 The callers are the per-tool actions beside this script: cache-sbt, setup-mise and cache-uv.
@@ -49,6 +49,10 @@ class Contents:
     excludes: tuple[str, ...]
     is_key_file: Callable[[Path], bool]
     details: Callable[[Path], tuple[str, ...]] = no_details
+    # The folder, under the markers, that holds this kind's markers. A fresh restore empties folders other locations
+    # extract into too, as every uv project's cache is the same folder, so it forgets their markers with its own, and
+    # only those: the sbt and mise caches it leaves alone take minutes to download again.
+    marker_folder: str = ""
 
 
 # --- Each kind's key files and folders -------------------------------------------------------------------------------
@@ -127,6 +131,7 @@ def uv_packages(env: Env, home: Path) -> Contents:
         paths=(cache_dir,),
         excludes=(str(cache_dir / "builds-v0"), "*.lock"),
         is_key_file=lambda path: path == lock,
+        marker_folder="uv",
     )
 
 
@@ -186,7 +191,7 @@ def location(url: str, repository: str, kind: str, env: Env) -> str:
             tools_hash = hashlib.sha256(env["S3_CACHE_TOOLS"].encode()).hexdigest()[:16]
             parts = [url, repository, "mise-tools", tools_hash]
         case "uv":
-            parts = [url, repository, "uv", str(uv_project(env))]
+            parts = [url, repository, "uv-v2", str(uv_project(env))]
         case _:
             parts = [url, repository, env.get("S3_CACHE_SCOPE", "")]
     return "/".join(part.strip("/") for part in parts if part.strip("/") and part.strip("/") != ".")
@@ -419,20 +424,20 @@ def markers(home: Path) -> Path:
     return home / ".cache" / "sbt-dependency-cache"
 
 
-def marker(home: Path, base: str) -> Path:
-    return markers(home) / hashlib.sha256(base.encode()).hexdigest()[:16]
+def marker(cache: Cache) -> Path:
+    return markers(cache.home) / cache.contents.marker_folder / hashlib.sha256(cache.base.encode()).hexdigest()[:16]
 
 
-def marked_key(home: Path, base: str) -> str | None:
+def marked_key(cache: Cache) -> str | None:
     try:
-        return marker(home, base).read_text().strip()
+        return marker(cache).read_text().strip()
     except FileNotFoundError:
         return None
 
 
-def mark(home: Path, base: str, key: str) -> None:
-    markers(home).mkdir(parents=True, exist_ok=True)
-    marker(home, base).write_text(key)
+def mark(cache: Cache, key: str) -> None:
+    marker(cache).parent.mkdir(parents=True, exist_ok=True)
+    marker(cache).write_text(key)
 
 
 def discard(home: Path, contents: Contents) -> None:
@@ -443,12 +448,20 @@ def discard(home: Path, contents: Contents) -> None:
         shutil.rmtree(home / path, ignore_errors=True)
 
 
+def start_fresh(cache: Cache) -> None:
+    """Empties the folders the archive holds, so what a save then packs is only what this job restores and
+    downloads, not what earlier jobs on the runner left there."""
+    shutil.rmtree(markers(cache.home) / cache.contents.marker_folder, ignore_errors=True)
+    for path in cache.contents.paths:
+        shutil.rmtree(cache.home / path, ignore_errors=True)
+
+
 def download(cache: Cache, effects: Effects, key: str) -> str:
     started = effects.clock()
     effects.s3.download(archive_url(cache.base, key), cache.archive)
     downloaded = effects.clock()
     # Drop the marker first, so a failed extraction can't leave a runner claiming a key it doesn't have.
-    marker(cache.home, cache.base).unlink(missing_ok=True)
+    marker(cache).unlink(missing_ok=True)
     try:
         effects.archiver.unpack(cache.archive, cache.home)
     except Exception:
@@ -456,7 +469,7 @@ def download(cache: Cache, effects: Effects, key: str) -> str:
         # from nothing rather than from that.
         discard(cache.home, cache.contents)
         raise
-    mark(cache.home, cache.base, key)
+    mark(cache, key)
     wanted = "" if key == cache.key else f" (newest from main; wanted {cache.key})"
     return (
         f"restored {key}{wanted}: {human(cache.archive.stat().st_size)} downloaded in {downloaded - started:.0f}s,"
@@ -465,7 +478,7 @@ def download(cache: Cache, effects: Effects, key: str) -> str:
 
 
 def restore(cache: Cache, effects: Effects) -> str:
-    marked = marked_key(cache.home, cache.base)
+    marked = marked_key(cache)
     latest = None if marked == cache.key else effects.s3.read_text(f"{cache.base}/latest")
     found = source(
         cache.key, marked, latest and latest.strip(), lambda key: effects.s3.exists(archive_url(cache.base, key))
@@ -484,7 +497,7 @@ def restore(cache: Cache, effects: Effects) -> str:
 def save(cache: Cache, effects: Effects) -> str:
     url = archive_url(cache.base, cache.key)
     if effects.s3.exists(url):
-        mark(cache.home, cache.base, cache.key)
+        mark(cache, cache.key)
         outcome = f"{cache.key} is already saved"
     else:
         paths = [path for path in cache.contents.paths if (cache.home / path).is_dir()]
@@ -497,7 +510,7 @@ def save(cache: Cache, effects: Effects) -> str:
         uploaded = effects.clock()
         # Only after an upload: an older commit's job that finishes last must not point latest back at its key.
         effects.s3.write_text(f"{cache.base}/latest", cache.key)
-        mark(cache.home, cache.base, cache.key)
+        mark(cache, cache.key)
         outcome = (
             f"saved {cache.key}: {human(cache.archive.stat().st_size)} packed in {packed - started:.0f}s,"
             f" uploaded in {uploaded - packed:.0f}s"
@@ -530,6 +543,9 @@ def run(argv: Sequence[str], env: Env, home: Path, effects: Effects, out: Callab
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["save", "restore"])
     parser.add_argument("--kind", choices=KINDS, required=True)
+    # For a job that saves: start from empty folders when the job's key has no archive yet, so the archive it saves
+    # holds only what this job restores and downloads, not what earlier jobs on the runner left there.
+    parser.add_argument("--fresh", action="store_true")
     args = parser.parse_args(argv)
     kind = KINDS[args.kind]
     url = env.get("S3_CACHE_URL", "").rstrip("/")
@@ -554,6 +570,10 @@ def run(argv: Sequence[str], env: Env, home: Path, effects: Effects, out: Callab
             contents=contents,
             archive=archive,
         )
+        # Only when the save will pack: it skips a key already in S3, and starting fresh for it would only cost the
+        # runner the other projects' packages, and this one's archive downloaded again.
+        if args.fresh and args.mode == "restore" and not effects.s3.exists(archive_url(cache.base, cache.key)):
+            start_fresh(cache)
         outcome = save(cache, effects) if args.mode == "save" else restore(cache, effects)
         out(f"::notice::{kind.label}: {outcome} ({effects.clock() - start:.0f}s in all)")
         # Its own try: stats that fail to compute cost the log a line, not the cache.

@@ -64,11 +64,11 @@ function run(
   kind,
   mode,
   scope,
-  { env = process.env, spawn = spawnSync, log = console.log, append = appendFileSync } = {},
+  { env = process.env, spawn = spawnSync, log = console.log, append = appendFileSync, fresh = false } = {},
 ) {
   if (mode === "restore") rememberRegion(env, append, log);
   const scriptEnv = mode === "save" ? withRestoredRegion(env) : env;
-  const result = spawn("python3", [SCRIPT, mode, "--kind", kind], {
+  const result = spawn("python3", [SCRIPT, mode, "--kind", kind, ...(fresh ? ["--fresh"] : [])], {
     stdio: "inherit",
     env: { ...scriptEnv, S3_CACHE_URL: input("url", env), S3_CACHE_SCOPE: scope },
   });
