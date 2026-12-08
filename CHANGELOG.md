@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/narrative-io/common-github/compare/v1.2.3...v1.3.0) (2026-12-08)
+
+
+### Features
+
+* **build-dependency-cache:** cache-uv caches a list of uv projects in one archive under a scope (SC-92274) ([#27](https://github.com/narrative-io/common-github/issues/27)) ([c47d62a](https://github.com/narrative-io/common-github/commit/c47d62a335b11a1da7c37c835255ddd5c9ffe226))
+
 ## [1.2.3](https://github.com/narrative-io/common-github/compare/v1.2.2...v1.2.3) (2026-12-08)
 
 
