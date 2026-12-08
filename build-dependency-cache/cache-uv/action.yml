@@ -1,9 +1,10 @@
 name: Cache uv's packages
 description: >
   Restore uv's cache, the packages a project's `uv sync` downloads, from S3 when the step runs, and save it
-  when the job ends, through ../s3_cache.py. Each project keeps its own archive, keyed on its uv.lock.
+  when the job ends, through ../s3_cache.py. Each project keeps its own archive, keyed on its uv.lock, or a list of
+  projects one archive under its scope, keyed on each of their uv.lock files.
 
-  Put the step before the project's first `uv sync`. It saves from its post step, after every other step of
+  Put the step before the projects' first `uv sync`. It saves from its post step, after every other step of
   the job has passed, only in a job that passes save as true, and only on a push to main.
 
   If a restore or save fails, the step logs a warning and the job carries on; uv then downloads what it
@@ -15,6 +16,17 @@ inputs:
     description: >
       The project's folder, the one holding its uv.lock, relative to the repository root. Empty for a project
       at the root.
+    default: ""
+  working_directories:
+    description: >
+      Instead of working_directory, the folders of several projects, a line each, such as a nio command prints a
+      group's: one archive, under scope, keyed on each project's uv.lock, restored once and saved once. Every
+      project's uv cache is the same folder, so a job that syncs several projects can only save them together.
+    default: ""
+  scope:
+    description: >
+      With working_directories, the folder its archive is kept under, such as the group's name. Required with it,
+      and unused without it.
     default: ""
   save:
     description: >

@@ -90,6 +90,16 @@ def test_uv_packages_are_keyed_by_their_project_lock_and_leave_out_builds() -> N
     assert ".cache/uv/builds-v0" in contents.excludes
 
 
+def test_uv_packages_of_a_list_of_projects_are_keyed_by_each_project_lock() -> None:
+    contents = s3_cache.uv_packages({"S3_CACHE_SCOPE": "group", "S3_CACHE_UV_PROJECTS": "a\n b/ \n\n.\n"}, HOME)
+    assert [contents.is_key_file(Path(p)) for p in ("a/uv.lock", "b/uv.lock", "uv.lock", "group/uv.lock")] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+
+
 def test_uv_packages_default_to_the_root_project() -> None:
     assert s3_cache.uv_packages({}, HOME).is_key_file(Path("uv.lock"))
 
@@ -459,6 +469,17 @@ def test_uv_saves_its_cache_but_not_its_builds(runner: Runner) -> None:
     assert (fresh.home / ".cache/uv/wheels-v5/pypi/requests.whl").read_text() == "wheel"
     assert not (fresh.home / ".cache/uv/builds-v0").exists()
     assert "no archive for " in fresh.outcome("restore", "--kind", "uv")
+
+
+def test_a_list_of_uv_projects_saves_one_archive_under_its_scope(runner: Runner) -> None:
+    runner.tracked["a/uv.lock"] = "c1"
+    runner.tracked["b/uv.lock"] = "c2"
+    write(runner.home / ".cache/uv/wheels-v5/pypi/requests.whl", "wheel")
+    runner.run("save", "--kind", "uv", S3_CACHE_SCOPE="group", S3_CACHE_UV_PROJECTS="a\nb")
+    assert runner.s3.keys("/latest") == ["s3://bucket/prefix/example/uv-v2/group/latest"]
+    fresh = runner.new_runner("second")
+    assert "restored " in fresh.outcome("restore", "--kind", "uv", S3_CACHE_SCOPE="group", S3_CACHE_UV_PROJECTS="a\nb")
+    assert (fresh.home / ".cache/uv/wheels-v5/pypi/requests.whl").read_text() == "wheel"
 
 
 def test_a_fresh_uv_restore_deletes_other_projects_packages_and_restores_its_own(runner: Runner) -> None:

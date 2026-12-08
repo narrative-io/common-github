@@ -58,19 +58,38 @@ function withRestoredRegion(env) {
   return restored;
 }
 
+// What a cache-uv step caches: the one project working_directory names, or the projects working_directories lists, a
+// line each, as a nio command prints a group's, under the scope that names them. Returns the scope that keeps the
+// archive apart, and the list s3_cache.py keys it on, or an error when a list comes without its scope.
+function uvTarget(env = process.env) {
+  const projects = input("working_directories", env);
+  if (!projects) return { scope: input("working_directory", env), projects: "" };
+  const scope = input("scope", env);
+  if (!scope) return { error: "working_directories needs a scope, the folder its archive is kept under" };
+  return { scope, projects };
+}
+
 // Runs s3_cache.py and returns the step's exit status. scope is the folder that keeps the job's archives apart: an
-// aggregate for sbt, the project for uv.
+// aggregate for sbt, the project or a scope of projects for uv. projects lists, a line each, the uv projects whose
+// locks key a scope's archive.
 function run(
   kind,
   mode,
   scope,
-  { env = process.env, spawn = spawnSync, log = console.log, append = appendFileSync, fresh = false } = {},
+  {
+    env = process.env,
+    spawn = spawnSync,
+    log = console.log,
+    append = appendFileSync,
+    fresh = false,
+    projects = "",
+  } = {},
 ) {
   if (mode === "restore") rememberRegion(env, append, log);
   const scriptEnv = mode === "save" ? withRestoredRegion(env) : env;
   const result = spawn("python3", [SCRIPT, mode, "--kind", kind, ...(fresh ? ["--fresh"] : [])], {
     stdio: "inherit",
-    env: { ...scriptEnv, S3_CACHE_URL: input("url", env), S3_CACHE_SCOPE: scope },
+    env: { ...scriptEnv, S3_CACHE_URL: input("url", env), S3_CACHE_SCOPE: scope, S3_CACHE_UV_PROJECTS: projects },
   });
   const failed = Boolean(result.error) || result.status !== 0;
   if (failed) {
@@ -86,4 +105,4 @@ function saveIfAsked(kind, scope, effects = {}) {
   return shouldSave(effects.env) ? run(kind, "save", scope, effects) : 0;
 }
 
-module.exports = { input, shouldSave, run, saveIfAsked };
+module.exports = { input, shouldSave, uvTarget, run, saveIfAsked };
