@@ -419,20 +419,20 @@ def markers(home: Path) -> Path:
     return home / ".cache" / "sbt-dependency-cache"
 
 
-def marker(home: Path, base: str) -> Path:
-    return markers(home) / hashlib.sha256(base.encode()).hexdigest()[:16]
+def marker(cache: Cache) -> Path:
+    return markers(cache.home) / hashlib.sha256(cache.base.encode()).hexdigest()[:16]
 
 
-def marked_key(home: Path, base: str) -> str | None:
+def marked_key(cache: Cache) -> str | None:
     try:
-        return marker(home, base).read_text().strip()
+        return marker(cache).read_text().strip()
     except FileNotFoundError:
         return None
 
 
-def mark(home: Path, base: str, key: str) -> None:
-    markers(home).mkdir(parents=True, exist_ok=True)
-    marker(home, base).write_text(key)
+def mark(cache: Cache, key: str) -> None:
+    marker(cache).parent.mkdir(parents=True, exist_ok=True)
+    marker(cache).write_text(key)
 
 
 def discard(home: Path, contents: Contents) -> None:
@@ -448,7 +448,7 @@ def download(cache: Cache, effects: Effects, key: str) -> str:
     effects.s3.download(archive_url(cache.base, key), cache.archive)
     downloaded = effects.clock()
     # Drop the marker first, so a failed extraction can't leave a runner claiming a key it doesn't have.
-    marker(cache.home, cache.base).unlink(missing_ok=True)
+    marker(cache).unlink(missing_ok=True)
     try:
         effects.archiver.unpack(cache.archive, cache.home)
     except Exception:
@@ -456,7 +456,7 @@ def download(cache: Cache, effects: Effects, key: str) -> str:
         # from nothing rather than from that.
         discard(cache.home, cache.contents)
         raise
-    mark(cache.home, cache.base, key)
+    mark(cache, key)
     wanted = "" if key == cache.key else f" (newest from main; wanted {cache.key})"
     return (
         f"restored {key}{wanted}: {human(cache.archive.stat().st_size)} downloaded in {downloaded - started:.0f}s,"
@@ -465,7 +465,7 @@ def download(cache: Cache, effects: Effects, key: str) -> str:
 
 
 def restore(cache: Cache, effects: Effects) -> str:
-    marked = marked_key(cache.home, cache.base)
+    marked = marked_key(cache)
     latest = None if marked == cache.key else effects.s3.read_text(f"{cache.base}/latest")
     found = source(
         cache.key, marked, latest and latest.strip(), lambda key: effects.s3.exists(archive_url(cache.base, key))
@@ -484,7 +484,7 @@ def restore(cache: Cache, effects: Effects) -> str:
 def save(cache: Cache, effects: Effects) -> str:
     url = archive_url(cache.base, cache.key)
     if effects.s3.exists(url):
-        mark(cache.home, cache.base, cache.key)
+        mark(cache, cache.key)
         outcome = f"{cache.key} is already saved"
     else:
         paths = [path for path in cache.contents.paths if (cache.home / path).is_dir()]
@@ -497,7 +497,7 @@ def save(cache: Cache, effects: Effects) -> str:
         uploaded = effects.clock()
         # Only after an upload: an older commit's job that finishes last must not point latest back at its key.
         effects.s3.write_text(f"{cache.base}/latest", cache.key)
-        mark(cache.home, cache.base, cache.key)
+        mark(cache, cache.key)
         outcome = (
             f"saved {cache.key}: {human(cache.archive.stat().st_size)} packed in {packed - started:.0f}s,"
             f" uploaded in {uploaded - packed:.0f}s"
