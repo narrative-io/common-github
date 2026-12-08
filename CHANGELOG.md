@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.3](https://github.com/narrative-io/common-github/compare/v1.2.2...v1.2.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* **build-dependency-cache:** save each uv project's own packages, not the runner's whole uv cache (SC-92179) ([#26](https://github.com/narrative-io/common-github/issues/26)) ([c860f21](https://github.com/narrative-io/common-github/commit/c860f211ef135afceae8c0fb973664d81ed3860f))
+
 ## [1.2.2](https://github.com/narrative-io/common-github/compare/v1.2.1...v1.2.2) (2026-11-24)
 
 
