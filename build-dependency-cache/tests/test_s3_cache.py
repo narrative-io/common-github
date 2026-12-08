@@ -129,8 +129,8 @@ def test_mise_archives_live_under_a_hash_of_the_tools() -> None:
 
 
 def test_uv_archives_live_under_the_project() -> None:
-    assert s3_cache.location("s3://b/p", "repo", "uv", {"S3_CACHE_SCOPE": "sub"}) == "s3://b/p/repo/uv/sub"
-    assert s3_cache.location("s3://b/p", "repo", "uv", {}) == "s3://b/p/repo/uv"
+    assert s3_cache.location("s3://b/p", "repo", "uv", {"S3_CACHE_SCOPE": "sub"}) == "s3://b/p/repo/uv-v2/sub"
+    assert s3_cache.location("s3://b/p", "repo", "uv", {}) == "s3://b/p/repo/uv-v2"
 
 
 def never(key: str) -> bool:
@@ -453,9 +453,40 @@ def test_uv_saves_its_cache_but_not_its_builds(runner: Runner) -> None:
     write(runner.home / ".cache/uv/wheels-v5/pypi/requests.whl", "wheel")
     write(runner.home / ".cache/uv/builds-v0/tmp/env", "build")
     runner.run("save", "--kind", "uv", S3_CACHE_SCOPE="sub")
-    assert runner.s3.keys("/latest") == ["s3://bucket/prefix/example/uv/sub/latest"]
+    assert runner.s3.keys("/latest") == ["s3://bucket/prefix/example/uv-v2/sub/latest"]
     fresh = runner.new_runner("second")
     assert "restored " in fresh.outcome("restore", "--kind", "uv", S3_CACHE_SCOPE="sub")
     assert (fresh.home / ".cache/uv/wheels-v5/pypi/requests.whl").read_text() == "wheel"
     assert not (fresh.home / ".cache/uv/builds-v0").exists()
     assert "no archive for " in fresh.outcome("restore", "--kind", "uv")
+
+
+def test_a_fresh_uv_restore_deletes_other_projects_packages_and_restores_its_own(runner: Runner) -> None:
+    runner.tracked["sub/uv.lock"] = "c3"
+    write(runner.home / ".cache/uv/wheels-v5/pypi/requests.whl", "wheel")
+    runner.run("save", "--kind", "uv", S3_CACHE_SCOPE="sub")
+    runner.tracked["sub/uv.lock"] = "c4"
+    write(runner.home / ".cache/uv/wheels-v5/pypi/torch.whl", "another project's wheel")
+    assert "restored " in runner.outcome("restore", "--fresh", "--kind", "uv", S3_CACHE_SCOPE="sub")
+    assert (runner.home / ".cache/uv/wheels-v5/pypi/requests.whl").read_text() == "wheel"
+    assert not (runner.home / ".cache/uv/wheels-v5/pypi/torch.whl").exists()
+
+
+def test_a_fresh_uv_restore_forgets_the_uv_markers_but_keeps_the_others(runner: Runner) -> None:
+    runner.tracked["other/uv.lock"] = "c4"
+    write(runner.home / ".cache/coursier/v1/a.jar", "jar")
+    write(runner.home / ".cache/uv/wheels-v5/pypi/torch.whl", "another project's wheel")
+    runner.run("save", "--kind", "sbt")
+    runner.run("save", "--kind", "uv", S3_CACHE_SCOPE="other")
+    runner.outcome("restore", "--fresh", "--kind", "uv", S3_CACHE_SCOPE="sub")
+    assert "runner already has " in runner.outcome("restore", "--kind", "sbt")
+    assert "restored " in runner.outcome("restore", "--kind", "uv", S3_CACHE_SCOPE="other")
+
+
+def test_a_fresh_uv_restore_of_a_saved_key_keeps_the_folder(runner: Runner) -> None:
+    runner.tracked["sub/uv.lock"] = "c3"
+    write(runner.home / ".cache/uv/wheels-v5/pypi/requests.whl", "wheel")
+    runner.run("save", "--kind", "uv", S3_CACHE_SCOPE="sub")
+    write(runner.home / ".cache/uv/wheels-v5/pypi/torch.whl", "another project's wheel")
+    assert "runner already has " in runner.outcome("restore", "--fresh", "--kind", "uv", S3_CACHE_SCOPE="sub")
+    assert (runner.home / ".cache/uv/wheels-v5/pypi/torch.whl").exists()

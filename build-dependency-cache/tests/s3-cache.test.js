@@ -48,6 +48,12 @@ test("run passes the kind, mode, url and scope to s3_cache.py", () => {
   assert.equal(calls[0].env.PATH, "/bin");
 });
 
+test("a fresh restore passes --fresh to s3_cache.py", () => {
+  const { calls, spawn } = fakeSpawn({ status: 0 });
+  run("uv", "restore", "sub", { env: {}, spawn, log: () => {}, fresh: true });
+  assert.deepEqual(calls[0].args.slice(1), ["restore", "--kind", "uv", "--fresh"]);
+});
+
 test("run fails the step, and says why, when s3_cache.py fails", () => {
   const lines = [];
   const { spawn } = fakeSpawn({ status: 1 });

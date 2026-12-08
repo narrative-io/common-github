@@ -65,15 +65,25 @@ Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repos
 |                                    | sbt (`cache-sbt`)                                                             | mise (`setup-mise`)                                                         | uv (`cache-uv`)                                       |
 | ---------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------- |
 | Folders, under `HOME`              | `.cache/coursier`, `.ivy2/cache`, `.sbt/boot`, `.sbt/1.0/zinc`                | `.local/share/mise`, without `downloads/`                                   | `.cache/uv` (or `UV_CACHE_DIR`), without `builds-v0/` |
-| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv/<working_directory>`                              |
+| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv-v2/<working_directory>`                           |
 | Key: a hash of these tracked files | every `*.sbt`; `*.scala` and `build.properties` under `project/`; `mise.toml` | every `mise.toml`, `.mise.toml`, `mise.lock` and `.tool-versions`           | the project's `uv.lock`                               |
 | Saves                              | from its post step, when the job ends with every step passed, if `save: true` | right after `mise-action` installs, after `mise prune --yes --tools`        | from its post step, as `cache-sbt`, if `save: true`   |
 
 - **The key** hashes each key file's object ID in git's index, not the file on disk, so a job that edits build files
   between restore and save, as `sbt-dependency-submission` does in `project/`, still saves under the key it restored.
 - **Restore** takes the archive for the exact key, else the one `latest` names, and the tool fetches whatever changed
-  since. A runner that already restored or saved the key skips the download: runners take several jobs before they're
-  replaced. A half-extracted archive is deleted, folders and all, rather than left looking complete.
+  since. A half-extracted archive is deleted, folders and all, rather than left looking complete.
+- **A runner downloads an archive once.** Runners take several jobs before they're replaced, and keep the unpacked
+  folders between them; the archive itself is deleted with the job's temporary folder. A marker per archive location,
+  under `~/.cache/sbt-dependency-cache/`, names the key the runner last restored or saved there. A restore whose key the
+  marker names asks nothing of S3, and one that falls back to the `latest` the marker names downloads nothing. A runner
+  downloads again when the key changes and S3 has a newer archive, and after a failed extraction, which deletes every
+  marker. The markers assume a runner's `HOME` serves one job at a time, as one runner per instance does.
+- **A uv job that saves a new key starts from an empty folder.** Every project's uv cache is the same `~/.cache/uv`, so
+  on a runner that has run other projects, the folder holds their packages too, and the archive would take them in.
+  When the job's key has no archive yet, which is when its save will pack one, the job deletes the folder and the uv
+  markers first, so its archive holds only what it restores and what its own `uv sync` downloads; the sbt and mise
+  markers stay, as their folders do. When the key is already saved, the job restores as any other.
 - **Save** only acts on a push to `main`, and only for a key that has no archive yet; `latest` moves only after the
   upload. Archives expire with the bucket's lifecycle rule, and the next push to `main` saves the key again.
 - **Failures only warn, except a missing URL.** A restore or save that fails, because S3 can't be reached or an archive
