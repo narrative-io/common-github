@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 
-const { input, shouldSave, run, saveIfAsked } = require("../s3-cache.js");
+const { input, shouldSave, uvTarget, run, saveIfAsked } = require("../s3-cache.js");
 
 const MAIN = { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" };
 
@@ -52,6 +52,28 @@ test("a fresh restore passes --fresh to s3_cache.py", () => {
   const { calls, spawn } = fakeSpawn({ status: 0 });
   run("uv", "restore", "sub", { env: {}, spawn, log: () => {}, fresh: true });
   assert.deepEqual(calls[0].args.slice(1), ["restore", "--kind", "uv", "--fresh"]);
+});
+
+test("run passes the uv projects a scope's archive is keyed on to s3_cache.py", () => {
+  const { calls, spawn } = fakeSpawn({ status: 0 });
+  run("uv", "restore", "group", { env: {}, spawn, log: () => {}, projects: "a\nb" });
+  assert.equal(calls[0].env.S3_CACHE_SCOPE, "group");
+  assert.equal(calls[0].env.S3_CACHE_UV_PROJECTS, "a\nb");
+});
+
+test("uv caches the one project working_directory names, without a list", () => {
+  assert.deepEqual(uvTarget({ INPUT_WORKING_DIRECTORY: "sub" }), { scope: "sub", projects: "" });
+});
+
+test("uv caches the projects working_directories lists under their scope", () => {
+  assert.deepEqual(uvTarget({ INPUT_WORKING_DIRECTORIES: "a\nb\n", INPUT_SCOPE: "group" }), {
+    scope: "group",
+    projects: "a\nb",
+  });
+});
+
+test("a list of uv projects without a scope is an error", () => {
+  assert.match(uvTarget({ INPUT_WORKING_DIRECTORIES: "a\nb" }).error, /needs a scope/);
 });
 
 test("run fails the step, and says why, when s3_cache.py fails", () => {

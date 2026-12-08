@@ -57,6 +57,21 @@ Pin a released version by its full commit SHA, as for everything in this reposit
     save: true # only in the job that syncs everything the project locks, such as its tests
 ```
 
+A job that syncs several uv projects, such as one that runs a nio group's preflight, lists them in
+`working_directories`, a line each, and names their archive with `scope`. Every project's uv cache is the same
+folder, so one archive holds them all:
+
+```yaml
+- name: Restore the uv cache
+  if: vars.UV_CACHE != 'off'
+  uses: narrative-io/common-github/build-dependency-cache/cache-uv@<full-40-char-sha> # vX.Y.Z
+  with:
+    url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
+    scope: control-plane # the folder its archive is kept under
+    working_directories: ${{ steps.setup.outputs.uv-projects }} # a line per folder holding a uv.lock
+    save: true
+```
+
 ## How an archive works
 
 Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repository>/<prefix>/<key>.tar.zst`, with a
@@ -65,8 +80,8 @@ Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repos
 |                                    | sbt (`cache-sbt`)                                                             | mise (`setup-mise`)                                                         | uv (`cache-uv`)                                       |
 | ---------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------- |
 | Folders, under `HOME`              | `.cache/coursier`, `.ivy2/cache`, `.sbt/boot`, `.sbt/1.0/zinc`                | `.local/share/mise`, without `downloads/`                                   | `.cache/uv` (or `UV_CACHE_DIR`), without `builds-v0/` |
-| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv-v2/<working_directory>`                           |
-| Key: a hash of these tracked files | every `*.sbt`; `*.scala` and `build.properties` under `project/`; `mise.toml` | every `mise.toml`, `.mise.toml`, `mise.lock` and `.tool-versions`           | the project's `uv.lock`                               |
+| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv-v2/<working_directory>`, or `uv-v2/<scope>`       |
+| Key: a hash of these tracked files | every `*.sbt`; `*.scala` and `build.properties` under `project/`; `mise.toml` | every `mise.toml`, `.mise.toml`, `mise.lock` and `.tool-versions`           | the `uv.lock` of the project, or of each listed       |
 | Saves                              | from its post step, when the job ends with every step passed, if `save: true` | right after `mise-action` installs, after `mise prune --yes --tools`        | from its post step, as `cache-sbt`, if `save: true`   |
 
 - **The key** hashes each key file's object ID in git's index, not the file on disk, so a job that edits build files

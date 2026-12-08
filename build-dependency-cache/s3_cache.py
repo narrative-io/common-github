@@ -4,7 +4,7 @@ uv's cache (the packages a project's `uv sync` downloaded).
 
 The archive for a build lives at $S3_CACHE_URL/<repository>[/<scope>]/<key>.tar.zst for sbt, at
 $S3_CACHE_URL/<repository>/mise-tools/<tools hash>/<key>.tar.zst for mise, and at
-$S3_CACHE_URL/<repository>/uv-v2/<project>/<key>.tar.zst for uv, where the key hashes the files the kind names, and
+$S3_CACHE_URL/<repository>/uv-v2/<project, or scope of projects>/<key>.tar.zst for uv, where the key hashes the files the kind names, and
 latest beside it names the key main saved last. A scope gives a set of jobs, such as one aggregate's, archives of
 their own. Archives expire with the bucket's lifecycle rule; the first push to main after that saves the key again.
 The callers are the per-tool actions beside this script: cache-sbt, setup-mise and cache-uv.
@@ -94,8 +94,15 @@ def uv_cache_dir(env: Env, home: Path) -> Path:
 
 
 def uv_project(env: Env) -> Path:
-    """The project whose uv.lock keys the archive: the scope, else the repository root."""
+    """The folder the archive lives under: the scope, else the repository root."""
     return Path(env.get("S3_CACHE_SCOPE", "").strip("/") or ".")
+
+
+def uv_projects(env: Env) -> tuple[Path, ...]:
+    """The projects whose uv.lock files key the archive: those S3_CACHE_UV_PROJECTS lists, a line each, as cache-uv's
+    working_directories gives them, else the one the scope names."""
+    listed = [line.strip().strip("/") or "." for line in env.get("S3_CACHE_UV_PROJECTS", "").splitlines()]
+    return tuple(Path(project) for project in listed if project) or (uv_project(env),)
 
 
 def sbt_dependencies(env: Env, home: Path) -> Contents:
@@ -125,12 +132,12 @@ def mise_tools(env: Env, home: Path) -> Contents:
 def uv_packages(env: Env, home: Path) -> Contents:
     # relative_to raises when UV_CACHE_DIR points outside HOME, as for mise.
     cache_dir = uv_cache_dir(env, home).relative_to(home)
-    lock = uv_project(env) / "uv.lock"
+    locks = frozenset(project / "uv.lock" for project in uv_projects(env))
     # builds-v0/ holds the throwaway environments uv builds source distributions in.
     return Contents(
         paths=(cache_dir,),
         excludes=(str(cache_dir / "builds-v0"), "*.lock"),
-        is_key_file=lambda path: path == lock,
+        is_key_file=lambda path: path in locks,
         marker_folder="uv",
     )
 
@@ -184,7 +191,8 @@ def location(url: str, repository: str, kind: str, env: Env) -> str:
 
     mise archives go under a hash of the mise version, the directory mise runs in and the tools a job installs, so
     jobs that install different tools keep separate archives, and latest only falls back to an archive of the same
-    tools. uv archives go under the project, so each project's packages keep an archive of their own.
+    tools. uv archives go under the project, or the scope that names a list of them, so each keeps an archive of its
+    own.
     """
     match kind:
         case "mise":
