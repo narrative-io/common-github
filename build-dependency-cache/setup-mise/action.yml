@@ -1,11 +1,9 @@
 name: Set up mise
 description: >
-  jdx/mise-action, with mise's data directory (the mise binary, and the tools and plugins it installs) kept in
-  S3 instead of GitHub's cache. Self-hosted runners in a private subnet reach GitHub's cache, which is Azure
-  storage, through their NAT gateway, and mise-action restored about 0.7 GB from it on every job; S3 in the
-  runners' region is reached through a free gateway endpoint. On a hit, mise-action finds the pinned binary and
-  every tool already installed, and downloads nothing but mise's signed checksums. On a miss, mise downloads
-  from GitHub releases, and a push to main saves the result.
+  jdx/mise-action, with mise's data directory (the mise binary, and the tools and plugins it installs) kept in S3
+  instead of GitHub's cache, so that a GitHub outage or rate limit doesn't fail the job. On a hit, mise-action
+  finds the pinned binary and every tool already installed, and downloads nothing but mise's signed checksums. On
+  a miss, mise downloads from GitHub releases, and a push to main saves the result.
 
   Use it in place of jdx/mise-action in any job that installs tools. A job that passes `install: false` gets
   its tools elsewhere, so it keeps jdx/mise-action with `cache: false`.
