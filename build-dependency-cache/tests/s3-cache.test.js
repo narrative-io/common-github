@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 
-const { input, shouldSave, uvTarget, run, saveIfAsked } = require("../s3-cache.js");
+const { input, shouldSave, uvTarget, terraformTarget, run, saveIfAsked } = require("../s3-cache.js");
 
 const MAIN = { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" };
 
@@ -74,6 +74,29 @@ test("uv caches the projects working_directories lists under their scope", () =>
 
 test("a list of uv projects without a scope is an error", () => {
   assert.match(uvTarget({ INPUT_WORKING_DIRECTORIES: "a\nb" }).error, /needs a scope/);
+});
+
+test("run passes the Terraform folders a scope's archive is keyed on to s3_cache.py", () => {
+  const { calls, spawn } = fakeSpawn({ status: 0 });
+  run("terraform", "restore", "group", { env: {}, spawn, log: () => {}, folders: "a\nshared/m" });
+  assert.equal(calls[0].env.S3_CACHE_SCOPE, "group");
+  assert.equal(calls[0].env.S3_CACHE_TERRAFORM_FOLDERS, "a\nshared/m");
+});
+
+test("Terraform caches every folder of the repository, under an optional scope, without a list", () => {
+  assert.deepEqual(terraformTarget({}), { scope: "", folders: "" });
+  assert.deepEqual(terraformTarget({ INPUT_SCOPE: "quick" }), { scope: "quick", folders: "" });
+});
+
+test("Terraform caches the folders working_directories lists under their scope", () => {
+  assert.deepEqual(terraformTarget({ INPUT_WORKING_DIRECTORIES: "a\nshared/m\n", INPUT_SCOPE: "group" }), {
+    scope: "group",
+    folders: "a\nshared/m",
+  });
+});
+
+test("a list of Terraform folders without a scope is an error", () => {
+  assert.match(terraformTarget({ INPUT_WORKING_DIRECTORIES: "a" }).error, /needs a scope/);
 });
 
 test("run fails the step, and says why, when s3_cache.py fails", () => {

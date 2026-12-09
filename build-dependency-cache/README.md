@@ -1,45 +1,56 @@
 # build-dependency-cache
 
-Actions that keep CI's dependency and tool caches in S3 instead of GitHub's cache. Our self-hosted runners sit in a
-private subnet: they reach GitHub's cache, which is Azure storage, and package registries through a NAT gateway that
-bills every byte, and S3 in their own region through a gateway endpoint that's free. Moving sbt's caches to S3 removed
-most of the NAT's traffic (SC-87124); mise's tools were most of what was left (SC-88184).
+Actions that keep CI's caches in S3 rather than in GitHub's cache.
 
-- [`cache-sbt`](cache-sbt/action.yml): sbt's dependency caches (coursier, ivy, the sbt launcher).
-- [`setup-mise`](setup-mise/action.yml): `jdx/mise-action`, with mise and the tools it installs kept in S3.
-- [`cache-uv`](cache-uv/action.yml): uv's cache, the packages a project's `uv sync` downloads.
-- [`s3_cache.py`](s3_cache.py): the archive logic all three share, and [`s3-cache.js`](s3-cache.js), which the
-  JavaScript actions start it with. Callers never run either directly.
+The caches keep CI working when a registry, GitHub or GitHub's cache is down or rate-limits us: the runners restore
+from S3, in their own region. They first moved to S3 to cut the NAT gateway's bill (SC-87124, SC-88184). The runners
+now reach the internet through an internet gateway, which doesn't bill by the byte, so the caches no longer save
+money.
+
+| Action                                            | What it caches                                                                    |
+| ------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [`cache-sbt`](cache-sbt/action.yml)               | sbt's dependencies: coursier, ivy and the sbt launcher                            |
+| [`setup-mise`](setup-mise/action.yml)             | mise and the tools it installs; it runs `jdx/mise-action`                         |
+| [`cache-uv`](cache-uv/action.yml)                 | uv's cache: the packages `uv sync` downloads                                      |
+| [`cache-terraform`](cache-terraform/action.yml)   | what nio's Terraform checks download: providers, and each folder's modules        |
+
+All four use [`s3_cache.py`](s3_cache.py), started by [`s3-cache.js`](s3-cache.js) in the JavaScript actions. Callers
+never run either directly.
 
 ## Configure
 
-The actions need the base S3 URL of the cache, `s3://<bucket>/<prefix>`, as their `url` input. It's kept out of this
-public repository, in an organization variable:
+Every action takes the cache's base S3 URL, `s3://<bucket>/<prefix>`, as its `url` input. The URL lives in an
+organization variable, not in this public repository:
 
 1. In the organization's settings, under **Secrets and variables → Actions → Variables**, create the variable
    `COMMON_GITHUB_BUILD_DEPENDENCY_CACHE` with that URL.
-2. Under **Repository access**, give it to every repository that uses these actions. A repository the variable isn't
-   shared with gets an empty `url`, and each cache step fails, so no job runs without its cache unnoticed. Make sure
-   it's a variable, not a secret: the steps read `vars`, and a secret of the same name leaves `url` empty.
-3. Give the runners read and write on that prefix, and an expiry rule for it.
+2. Under **Repository access**, share it with every repository that uses these actions. Without it, `url` is empty and
+   the cache step fails, so a job never runs without its cache unnoticed. It must be a variable, not a secret: the
+   steps read `vars`.
+3. Give the runners read and write access to the prefix, and an expiry rule for it.
 
-An action can't read the variable itself (its `action.yml` can't refer to `vars`), so every step passes it, as below.
-The bucket, its expiry rule and the runners' access to it are in narrative-devtools (`var/shared/` and
-`github-runner/terraform/iam.tf`).
+An `action.yml` can't read `vars`, so each step passes the URL itself, as below. The bucket, its expiry rule and the
+runners' access are in narrative-devtools (`var/shared/` and `github-runner/terraform/iam.tf`).
 
 ## Use
 
-Pin a released version by its full commit SHA, as for everything in this repository:
+Pin a released version by its full commit SHA. Each cache has a repository variable that turns it off when set to
+`off`.
+
+### sbt
 
 ```yaml
 - name: Restore the sbt dependency cache
-  # Repository variable: "off" turns the cache off.
   if: vars.SBT_DEPENDENCY_CACHE != 'off'
   uses: narrative-io/common-github/build-dependency-cache/cache-sbt@<full-40-char-sha> # vX.Y.Z
   with:
     url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
-    save: true # only in the job whose dependencies the archive should hold, such as sbt test
+    save: true # only in the job that downloads every dependency, such as sbt test
+```
 
+### mise
+
+```yaml
 - name: Set up mise
   uses: narrative-io/common-github/build-dependency-cache/setup-mise@<full-40-char-sha> # vX.Y.Z
   with:
@@ -47,19 +58,11 @@ Pin a released version by its full commit SHA, as for everything in this reposit
     version: 2026.11.10
     install_args: java asdf:mise-plugins/mise-sbt
     s3_cache: ${{ vars.MISE_TOOLS_CACHE != 'off' }}
-
-- name: Restore the uv cache
-  if: vars.UV_CACHE != 'off'
-  uses: narrative-io/common-github/build-dependency-cache/cache-uv@<full-40-char-sha> # vX.Y.Z
-  with:
-    url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
-    working_directory: my-project # the folder holding its uv.lock
-    save: true # only in the job that syncs everything the project locks, such as its tests
 ```
 
-A job that syncs several uv projects, such as one that runs a nio group's preflight, lists them in
-`working_directories`, a line each, and names their archive with `scope`. Every project's uv cache is the same
-folder, so one archive holds them all:
+### uv
+
+For one project:
 
 ```yaml
 - name: Restore the uv cache
@@ -67,89 +70,69 @@ folder, so one archive holds them all:
   uses: narrative-io/common-github/build-dependency-cache/cache-uv@<full-40-char-sha> # vX.Y.Z
   with:
     url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
-    scope: control-plane # the folder its archive is kept under
-    working_directories: ${{ steps.setup.outputs.uv-projects }} # a line per folder holding a uv.lock
+    working_directory: my-project # the folder with the uv.lock
+    save: true # only in the job that syncs everything, such as the tests
+```
+
+For several projects, such as a nio group's preflight, list them in `working_directories`, one per line, and name the
+archive with `scope`. All projects share one uv cache folder, so one archive holds them all:
+
+```yaml
+- name: Restore the uv cache
+  if: vars.UV_CACHE != 'off'
+  uses: narrative-io/common-github/build-dependency-cache/cache-uv@<full-40-char-sha> # vX.Y.Z
+  with:
+    url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
+    scope: control-plane # the folder the archive is kept under
+    working_directories: ${{ steps.setup.outputs.uv-projects }} # one folder with a uv.lock per line
     save: true
 ```
 
-## How an archive works
+### Terraform
 
-Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repository>/<prefix>/<key>.tar.zst`, with a
-`latest` file beside it naming the key `main` saved last.
+Put the step after mise's setup and before nio. Only the job that inits every folder saves.
 
-|                                    | sbt (`cache-sbt`)                                                             | mise (`setup-mise`)                                                         | uv (`cache-uv`)                                       |
-| ---------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Folders, under `HOME`              | `.cache/coursier`, `.ivy2/cache`, `.sbt/boot`, `.sbt/1.0/zinc`                | `.local/share/mise`, without `downloads/`                                   | `.cache/uv` (or `UV_CACHE_DIR`), without `builds-v0/` |
-| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv-v2/<working_directory>`, or `uv-v2/<scope>`       |
-| Key: a hash of these tracked files | every `*.sbt`; `*.scala` and `build.properties` under `project/`; `mise.toml` | every `mise.toml`, `.mise.toml`, `mise.lock` and `.tool-versions`           | the `uv.lock` of the project, or of each listed       |
-| Saves                              | from its post step, when the job ends with every step passed, if `save: true` | right after `mise-action` installs, after `mise prune --yes --tools`        | from its post step, as `cache-sbt`, if `save: true`   |
+A job that runs one nio group's checks lists that group's folders with `nio <group> list-tf-folders`, and names the
+archive with `scope`. The list includes the local modules the folders call, since they decide what init downloads too.
+A repository whose jobs all init the same folders can leave out both: the key then covers every folder.
 
-- **The key** hashes each key file's object ID in git's index, not the file on disk, so a job that edits build files
-  between restore and save, as `sbt-dependency-submission` does in `project/`, still saves under the key it restored.
-- **Restore** takes the archive for the exact key, else the one `latest` names, and the tool fetches whatever changed
-  since. A half-extracted archive is deleted, folders and all, rather than left looking complete.
-- **A runner downloads an archive once.** Runners take several jobs before they're replaced, and keep the unpacked
-  folders between them; the archive itself is deleted with the job's temporary folder. A marker per archive location,
-  under `~/.cache/sbt-dependency-cache/`, names the key the runner last restored or saved there. A restore whose key the
-  marker names asks nothing of S3, and one that falls back to the `latest` the marker names downloads nothing. A runner
-  downloads again when the key changes and S3 has a newer archive, and after a failed extraction, which deletes every
-  marker. The markers assume a runner's `HOME` serves one job at a time, as one runner per instance does.
-- **A uv job that saves a new key starts from an empty folder.** Every project's uv cache is the same `~/.cache/uv`, so
-  on a runner that has run other projects, the folder holds their packages too, and the archive would take them in.
-  When the job's key has no archive yet, which is when its save will pack one, the job deletes the folder and the uv
-  markers first, so its archive holds only what it restores and what its own `uv sync` downloads; the sbt and mise
-  markers stay, as their folders do. When the key is already saved, the job restores as any other.
-- **Save** only acts on a push to `main`, and only for a key that has no archive yet; `latest` moves only after the
-  upload. Archives expire with the bucket's lifecycle rule, and the next push to `main` saves the key again.
-- **Failures only warn, except a missing URL.** A restore or save that fails, because S3 can't be reached or an archive
-  is broken, logs a warning and the job carries on; the tool then downloads what it needs. An empty `url`, or a
-  JavaScript action that can't start Python, fails the step instead, since every job would otherwise quietly run
-  without its cache.
-- **Each restore and save reports** a notice with the archive's compressed size and how long the transfer and the tar
-  took, then what the folders hold on disk. The step's log breaks it down per folder in a collapsed group and, for
-  mise, lists the installed versions. Compare `main`'s saves over time to see whether an archive grows.
+```yaml
+- name: List the Terraform folders the group inits
+  id: tf
+  run: |
+    {
+      echo "folders<<EOF"
+      nio "$GROUP" list-tf-folders --quick --own
+      echo EOF
+    } >> "$GITHUB_OUTPUT"
+- name: Restore the Terraform cache
+  if: vars.TERRAFORM_CACHE != 'off' && steps.tf.outputs.folders != ''
+  uses: narrative-io/common-github/build-dependency-cache/cache-terraform@<full-40-char-sha> # vX.Y.Z
+  with:
+    url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
+    working_directories: ${{ steps.tf.outputs.folders }}
+    scope: quick-control-plane # the folder the archive is kept under
+    save: true # only in the job that runs lint-tf over every listed folder
+```
 
-### Why `cache-sbt` and `cache-uv` are JavaScript and `setup-mise` is composite
+## How it works
 
-`cache-sbt` and `cache-uv` are JavaScript actions only to get a post step, which saves when the job ends, after the
-build or `uv sync` has fetched everything, as `actions/cache` does. Composite actions can't have one, and without it
-every workflow would need a second step, placed last, to save. Their scripts only start `s3_cache.py`, through
-`s3-cache.js`.
-
-The save then runs after the post steps of any action placed below the cache step. `configure-aws-credentials` sets
-`AWS_REGION` and `AWS_DEFAULT_REGION` to empty strings in its post step, and the aws CLI takes an empty region as the
-region, so the restore keeps the region it ran with in the step's state, and the save takes it back, or unsets the
-variables when the restore ran without a region (a job that configures credentials only after the cache step). The credentials
-that post step blanks don't matter: the CLI skips them and uses the runner's instance role, as the restore did.
-
-`setup-mise` has to be composite to call `jdx/mise-action`, and saves right after the install instead: mise's folder is
-complete then, a job that fails later still saves it, and later steps can't add to it. Saving at the end would let the
-job's real work start a few seconds sooner on the pushes that save; its save step's comment explains the trade-off.
-
-None calls a sibling action: an action here can only reach another one with
-`uses: narrative-io/common-github/<path>@<commit>`, and a commit can't name itself. They run `s3_cache.py` from the
-checkout of this repository the runner made for the action.
-
-### What's trusted
-
-`mise-action` checks the restored mise binary against mise's signed checksums before running it. Nothing checks the
-tools, the jars or the packages. Only a push to `main` saves, but that's the actions' own check, not a permission:
-every job on the runner fleet can write the prefix, so an archive is only as trusted as everything that runs on the
-runners, pull requests included. GitHub's cache, by contrast, is scoped by branch.
+Each action packs some folders into a compressed archive in S3, keyed on the files that decide what gets downloaded.
+[internals.md](internals.md) says what each archive holds, how it's keyed, restored and saved, and what's trusted.
 
 ## Test
 
-The folder is a uv project, set up with mise: its `mise.toml` pins Python 3.11, the oldest a runner has, and the
-repository's pins uv and node. From the folder:
+The folder is a uv project, set up with mise. Its `mise.toml` pins Python 3.11, the oldest a runner has. The
+repository's `mise.toml` pins uv and node. From the folder:
 
 ```sh
 uv run pytest                        # s3_cache.py
-node --test tests/s3-cache.test.js   # s3-cache.js, which cache-sbt and cache-uv run
+node --test tests/s3-cache.test.js   # s3-cache.js, which the JavaScript actions run
 uv run ruff check . && uv run ruff format --check . && uv run ty check
 ```
 
-`s3_cache.py` keeps what it decides in pure functions, which the tests check with plain values, and takes S3, tar, git
-and the clock as parameters, so its restores and saves are tested against an S3 kept in memory and a throwaway `HOME`.
-The actions still run it with the runner's own `python3`: it needs nothing beyond the standard library. One test packs
-and unpacks with the real tar and zstd, and skips where tar isn't GNU tar, as on macOS. The `build-dependency-cache`
-workflow runs all of it on every pull request that changes this folder.
+`s3_cache.py` keeps its decisions in pure functions, tested with plain values. It takes S3, tar, git and the clock as
+parameters, so restores and saves are tested against an in-memory S3 and a throwaway `HOME`. It needs only the
+standard library, so the actions run it with the runner's own `python3`. One test packs and unpacks with the real tar
+and zstd; it skips where tar isn't GNU tar, as on macOS. The `build-dependency-cache` workflow runs all of it on every
+pull request that changes this folder.

@@ -104,6 +104,131 @@ def test_uv_packages_default_to_the_root_project() -> None:
     assert s3_cache.uv_packages({}, HOME).is_key_file(Path("uv.lock"))
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("main.tf", True),
+        ("vpc/modules/subnet/variables.tf", True),
+        ("vpc/.terraform.lock.hcl", True),
+        ("vpc/tests/plan.tftest.hcl", False),
+        ("vpc/terraform.tfvars", False),
+        ("vpc/main.tf.json", False),
+    ],
+)
+def test_terraform_key_files(path: str, *, expected: bool) -> None:
+    assert s3_cache.is_terraform_key_file(Path(path)) == expected
+
+
+MODULE_CALLS = b"""module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "5.1.0"
+  name    = "main"
+}
+
+module "lookup" {
+  source = "git@github.com:narrative-io/narrative-network-infra.git//main-vpc-lookup?ref=v1.2.0"
+}
+"""
+
+
+def test_a_tf_file_adds_its_module_calls_sorted_and_nothing_else() -> None:
+    assert s3_cache.terraform_key_part(Path("main.tf"), MODULE_CALLS) == (
+        b'source  = "terraform-aws-modules/vpc/aws"\n'
+        b'source = "git@github.com:narrative-io/narrative-network-infra.git//main-vpc-lookup?ref=v1.2.0"\n'
+        b'version = "5.1.0"'
+    )
+    assert s3_cache.terraform_key_part(Path("outputs.tf"), b'output "id" {\n  value = module.vpc.id\n}\n') == b""
+
+
+def test_a_lock_file_adds_all_of_itself() -> None:
+    assert s3_cache.terraform_key_part(Path("vpc/.terraform.lock.hcl"), b"locked") == b"locked"
+
+
+def terraform_key(files: Mapping[str, bytes]) -> str:
+    """The terraform key of a repository holding these files, each with an object ID of its content."""
+    object_ids = {path: f"id-{content.hex()}" for path, content in files.items()}
+    by_id = {object_ids[path]: content for path, content in files.items()}
+    return s3_cache.cache_key(
+        index(object_ids),
+        s3_cache.terraform_downloads({}, HOME),
+        lambda wanted: {object_id: by_id[object_id] for object_id in wanted},
+    )
+
+
+def test_the_terraform_key_changes_only_with_the_locks_and_the_module_calls() -> None:
+    key = terraform_key({"vpc/main.tf": MODULE_CALLS, "vpc/.terraform.lock.hcl": b"locked"})
+    assert key == terraform_key(
+        {
+            "vpc/main.tf": MODULE_CALLS.replace(b'"main"', b'"other"'),
+            "vpc/outputs.tf": b'output "id" {}\n',
+            "vpc/.terraform.lock.hcl": b"locked",
+            "README.md": b"docs",
+        }
+    )
+    assert key != terraform_key(
+        {"vpc/main.tf": MODULE_CALLS.replace(b"5.1.0", b"5.2.0"), "vpc/.terraform.lock.hcl": b"locked"}
+    )
+    assert key != terraform_key({"vpc/main.tf": MODULE_CALLS, "vpc/.terraform.lock.hcl": b"relocked"})
+    assert key != terraform_key({"other/main.tf": MODULE_CALLS, "vpc/.terraform.lock.hcl": b"locked"})
+
+
+def test_a_listed_terraform_key_reads_only_the_listed_folders_own_files() -> None:
+    env = {"S3_CACHE_TERRAFORM_FOLDERS": "vpc\nshared/m/\n"}
+    is_key_file = s3_cache.terraform_downloads(env, HOME).is_key_file
+    assert is_key_file(Path("vpc/main.tf"))
+    assert is_key_file(Path("vpc/.terraform.lock.hcl"))
+    assert is_key_file(Path("shared/m/main.tf"))
+    assert not is_key_file(Path("vpc/modules/subnet/main.tf"))
+    assert not is_key_file(Path("other/main.tf"))
+    assert s3_cache.terraform_downloads({"S3_CACHE_TERRAFORM_FOLDERS": "."}, HOME).is_key_file(Path("main.tf"))
+
+
+def test_a_kind_keyed_on_object_ids_reads_no_content() -> None:
+    sbt = s3_cache.sbt_dependencies({}, HOME)
+    assert len(s3_cache.cache_key(index({"build.sbt": "a1"}), sbt, never_read)) == 32
+
+
+def never_read(object_ids: Sequence[str]) -> Mapping[str, bytes]:
+    raise AssertionError(f"read {object_ids}")
+
+
+def test_parse_batch() -> None:
+    output = b"a1 blob 5\nhello\nb2 blob 0\n\n"
+    assert s3_cache.parse_batch(output) == {"a1": b"hello", "b2": b""}
+    with pytest.raises(RuntimeError, match="no object c3"):
+        s3_cache.parse_batch(b"c3 missing\n")
+
+
+def test_nio_terraform_dir() -> None:
+    assert s3_cache.nio_terraform_dir({}, HOME) == HOME / ".cache/nio/terraform-checks"
+    assert s3_cache.nio_terraform_dir({"XDG_CACHE_HOME": "/x"}, HOME) == Path("/x/nio/terraform-checks")
+
+
+def test_terraform_downloads_leave_out_what_nio_writes_beside_them(tmp_path: Path) -> None:
+    checks = tmp_path / ".cache/nio/terraform-checks"
+    write(checks / "plugins/registry.terraform.io/hashicorp/aws/5.0.0/linux_amd64/provider", "binary")
+    write(checks / "0123456789abcdef/modules/vpc-backend/main.tf", "module")
+    write(checks / "0123456789abcdef/terraform.tfstate", "{}")
+    write(checks / "0123456789abcdef-backend/.terraform/terraform.tfstate", "{}")
+    write(checks / "cached-only.tfrc", "config")
+    contents = s3_cache.terraform_downloads({}, tmp_path)
+    assert contents.paths == (Path(".cache/nio/terraform-checks"),)
+    assert contents.excludes == (
+        "*.tfrc",
+        ".cache/nio/terraform-checks/0123456789abcdef-backend",
+        ".cache/nio/terraform-checks/0123456789abcdef/terraform.tfstate",
+    )
+    kept = s3_cache.folder_stats(tmp_path, contents.paths[0], contents.excludes)
+    assert kept.files == 2
+
+
+def test_terraform_archives_live_under_terraform_and_the_scope() -> None:
+    assert s3_cache.location("s3://b/p", "repo", "terraform", {}) == "s3://b/p/repo/terraform"
+    assert s3_cache.location("s3://b/p", "repo", "terraform", {"S3_CACHE_SCOPE": "quick-nql"}) == (
+        "s3://b/p/repo/terraform/quick-nql"
+    )
+
+
 def index(entries: Mapping[str, str]) -> bytes:
     """What `git ls-files --stage -z` prints for these paths and object IDs."""
     return b"".join(f"100644 {object_id} 0\t{path}\0".encode() for path, object_id in entries.items())
@@ -245,6 +370,14 @@ def test_git_index_lists_what_git_tracks(tmp_path: Path) -> None:
     ]
 
 
+def test_git_blobs_reads_what_git_tracks(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    write(tmp_path / "main.tf", "module {}\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "main.tf"], check=True)
+    object_id = s3_cache.git_index(tmp_path).split(b" ")[1].decode()
+    assert s3_cache.git_blobs(tmp_path, [object_id, object_id]) == {object_id: b"module {}\n"}
+
+
 def test_git_index_fails_outside_a_repository(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="git ls-files failed"):
         s3_cache.git_index(tmp_path)
@@ -324,6 +457,8 @@ class Runner:
     s3: FakeS3 = field(default_factory=FakeS3)
     archiver: s3_cache.Archiver = field(default_factory=PlainTar)
     tracked: dict[str, str] = field(default_factory=lambda: {"build.sbt": "a1", "mise.toml": "b2"})
+    # The content of the tracked files a kind reads, by object ID.
+    objects: dict[str, bytes] = field(default_factory=dict)
 
     @property
     def home(self) -> Path:
@@ -332,7 +467,13 @@ class Runner:
     def run(self, *argv: str, **env: str) -> tuple[int, list[str]]:
         lines: list[str] = []
         (self.root / "tmp").mkdir(parents=True, exist_ok=True)
-        effects = Effects(s3=self.s3, archiver=self.archiver, index=lambda _: index(self.tracked), clock=lambda: 0.0)
+        effects = Effects(
+            s3=self.s3,
+            archiver=self.archiver,
+            index=lambda _: index(self.tracked),
+            clock=lambda: 0.0,
+            blobs=lambda _, object_ids: {object_id: self.objects[object_id] for object_id in object_ids},
+        )
         status = s3_cache.run(
             argv,
             {
@@ -355,7 +496,7 @@ class Runner:
 
     def new_runner(self, name: str) -> "Runner":
         """Another runner of the fleet: same S3 and workspace, an empty HOME."""
-        return Runner(self.root.parent / name, self.s3, self.archiver, self.tracked)
+        return Runner(self.root.parent / name, self.s3, self.archiver, self.tracked, self.objects)
 
 
 @pytest.fixture
@@ -511,3 +652,55 @@ def test_a_fresh_uv_restore_of_a_saved_key_keeps_the_folder(runner: Runner) -> N
     write(runner.home / ".cache/uv/wheels-v5/pypi/torch.whl", "another project's wheel")
     assert "runner already has " in runner.outcome("restore", "--fresh", "--kind", "uv", S3_CACHE_SCOPE="sub")
     assert (runner.home / ".cache/uv/wheels-v5/pypi/torch.whl").exists()
+
+
+def terraform_runner(runner: Runner) -> Runner:
+    runner.tracked["vpc/main.tf"] = "t1"
+    runner.objects["t1"] = MODULE_CALLS
+    return runner
+
+
+def test_terraform_saves_its_providers_and_modules_but_not_the_backend_inits(runner: Runner) -> None:
+    checks = terraform_runner(runner).home / ".cache/nio/terraform-checks"
+    write(checks / "plugins/registry.terraform.io/hashicorp/aws/5.0.0/linux_amd64/provider", "binary")
+    write(checks / "0123456789abcdef/modules/vpc/main.tf", "module")
+    write(checks / "0123456789abcdef-backend/.terraform/terraform.tfstate", "{}")
+    write(checks / "cached-only.tfrc", "config")
+    runner.run("save", "--kind", "terraform", S3_CACHE_SCOPE="quick")
+    assert runner.s3.keys("/latest") == ["s3://bucket/prefix/example/terraform/quick/latest"]
+    fresh = runner.new_runner("second")
+    assert "restored " in fresh.outcome("restore", "--kind", "terraform", S3_CACHE_SCOPE="quick")
+    restored = fresh.home / ".cache/nio/terraform-checks"
+    assert (restored / "plugins/registry.terraform.io/hashicorp/aws/5.0.0/linux_amd64/provider").read_text() == "binary"
+    assert (restored / "0123456789abcdef/modules/vpc/main.tf").read_text() == "module"
+    assert not (restored / "0123456789abcdef-backend").exists()
+    assert not (restored / "cached-only.tfrc").exists()
+    assert "runner already has " in fresh.outcome("restore", "--kind", "terraform", S3_CACHE_SCOPE="quick")
+
+
+def test_a_fresh_terraform_restore_deletes_other_repositories_downloads(runner: Runner) -> None:
+    checks = terraform_runner(runner).home / ".cache/nio/terraform-checks"
+    write(checks / "fedcba9876543210/modules/theirs/main.tf", "another repository's module")
+    assert "no archive for " in runner.outcome("restore", "--fresh", "--kind", "terraform")
+    assert not checks.exists()
+
+
+def test_a_terraform_cache_outside_home_only_warns(runner: Runner) -> None:
+    assert (
+        terraform_runner(runner)
+        .outcome("restore", "--kind", "terraform", XDG_CACHE_HOME="/elsewhere")
+        .startswith(
+            "::warning::Terraform cache: couldn't restore, so terraform init downloads every provider and module: "
+        )
+    )
+
+
+def test_a_listed_terraform_archive_ignores_the_other_folders(runner: Runner) -> None:
+    write(terraform_runner(runner).home / ".cache/nio/terraform-checks/plugins/p", "binary")
+    listed = {"S3_CACHE_SCOPE": "group", "S3_CACHE_TERRAFORM_FOLDERS": "vpc"}
+    runner.run("save", "--kind", "terraform", **listed)
+    assert runner.s3.keys("/latest") == ["s3://bucket/prefix/example/terraform/group/latest"]
+    runner.tracked["other/main.tf"] = "t2"
+    runner.objects["t2"] = MODULE_CALLS.replace(b"5.1.0", b"5.2.0")
+    assert "is already saved" in runner.outcome("save", "--kind", "terraform", **listed)
+    assert "saved " in runner.outcome("save", "--kind", "terraform", S3_CACHE_SCOPE="group")

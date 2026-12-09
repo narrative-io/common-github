@@ -10,8 +10,8 @@ Every repository is now backed up centrally by
 
 ## Contents
 
-- [`build-dependency-cache/`](build-dependency-cache/README.md): actions that keep CI's sbt dependencies, mise tools
-  and uv packages in S3 instead of GitHub's cache: `cache-sbt`, `setup-mise` and `cache-uv`.
+- [`build-dependency-cache/`](build-dependency-cache/README.md): actions that keep CI's caches in S3 instead of
+  GitHub's cache: `cache-sbt`, `setup-mise`, `cache-uv` and `cache-terraform`.
 
 ## Releases
 

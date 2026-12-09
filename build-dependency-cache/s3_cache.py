@@ -1,13 +1,15 @@
 """Restore or save a CI cache from S3. --kind picks what the archive holds: sbt is sbt's dependency caches (coursier,
 ivy, the sbt launcher), mise is mise's data directory (the mise binary, and the tools and plugins it installed), uv is
-uv's cache (the packages a project's `uv sync` downloaded).
+uv's cache (the packages a project's `uv sync` downloaded), terraform is what nio's Terraform checks downloaded (the
+providers, and each folder's modules).
 
 The archive for a build lives at $S3_CACHE_URL/<repository>[/<scope>]/<key>.tar.zst for sbt, at
 $S3_CACHE_URL/<repository>/mise-tools/<tools hash>/<key>.tar.zst for mise, and at
-$S3_CACHE_URL/<repository>/uv-v2/<project, or scope of projects>/<key>.tar.zst for uv, where the key hashes the files the kind names, and
+$S3_CACHE_URL/<repository>/uv-v2/<project, or scope of projects>/<key>.tar.zst for uv, and at
+$S3_CACHE_URL/<repository>/terraform[/<scope>]/<key>.tar.zst for terraform, where the key hashes the files the kind names, and
 latest beside it names the key main saved last. A scope gives a set of jobs, such as one aggregate's, archives of
 their own. Archives expire with the bucket's lifecycle rule; the first push to main after that saves the key again.
-The callers are the per-tool actions beside this script: cache-sbt, setup-mise and cache-uv.
+The callers are the per-tool actions beside this script: cache-sbt, setup-mise, cache-uv and cache-terraform.
 
 The runners start it with their own python3, so it uses only the standard library of the oldest Python they have,
 3.11. What it decides is in pure functions; what it does to S3, tar, git and the clock goes through Effects, which
@@ -17,6 +19,7 @@ main builds and the tests replace.
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +28,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from functools import partial
 from pathlib import Path
 from typing import Final, Protocol, TypeAlias
 
@@ -53,6 +57,9 @@ class Contents:
     # extract into too, as every uv project's cache is the same folder, so it forgets their markers with its own, and
     # only those: the sbt and mise caches it leaves alone take minutes to download again.
     marker_folder: str = ""
+    # What a key file adds to the key, from its path and its content in the index, when that's not all of it: the
+    # files whose part is empty are left out of the key. None keys on each file's object ID, which needs no content.
+    key_part: Callable[[Path, bytes], bytes] | None = None
 
 
 # --- Each kind's key files and folders -------------------------------------------------------------------------------
@@ -91,6 +98,41 @@ def uv_cache_dir(env: Env, home: Path) -> Path:
     cache_dir = env.get("UV_CACHE_DIR")
     xdg_cache_home = env.get("XDG_CACHE_HOME")
     return Path(cache_dir) if cache_dir else Path(xdg_cache_home) / "uv" if xdg_cache_home else home / ".cache" / "uv"
+
+
+def nio_terraform_dir(env: Env, home: Path) -> Path:
+    """Where nio's Terraform checks keep their provider cache and each folder's data directory, resolved as nio-cli's
+    terraform.py resolves it."""
+    xdg_cache_home = env.get("XDG_CACHE_HOME")
+    return (Path(xdg_cache_home) if xdg_cache_home else home / ".cache") / "nio" / "terraform-checks"
+
+
+TERRAFORM_LOCK_FILE: Final = ".terraform.lock.hcl"
+
+# A source or version argument: a module call's, and a provider requirement's or the odd resource's, which change as
+# rarely. Read line by line, not parsed: what it misses only falls back to latest, and init fetches what changed.
+MODULE_ARGUMENT: Final = re.compile(rb'^[ \t]*(?:source|version)[ \t]*=[ \t]*"[^"\n]*"', re.MULTILINE)
+
+
+def is_terraform_key_file(path: Path) -> bool:
+    return path.name == TERRAFORM_LOCK_FILE or path.suffix == ".tf"
+
+
+def terraform_folders(env: Env) -> frozenset[Path]:
+    """The folders whose files key the archive: those S3_CACHE_TERRAFORM_FOLDERS lists, a line each, as cache-terraform's
+    working_directories gives them, such as a nio group's from list-tf-folders. Empty for every folder of the
+    repository."""
+    listed = (line.strip().strip("/") or "." for line in env.get("S3_CACHE_TERRAFORM_FOLDERS", "").splitlines())
+    return frozenset(Path(folder) for folder in listed if folder)
+
+
+def terraform_key_part(path: Path, content: bytes) -> bytes:
+    """What decides what init downloads for a file: a lock file's providers, all of it, and a .tf file's module calls,
+    their source and version lines, sorted, so that moving a block or editing anything else keeps the key."""
+    if path.name == TERRAFORM_LOCK_FILE:
+        return content
+    lines = {match.group(0).strip() for match in MODULE_ARGUMENT.finditer(content)}
+    return b"\n".join(sorted(lines))
 
 
 def uv_project(env: Env) -> Path:
@@ -142,6 +184,29 @@ def uv_packages(env: Env, home: Path) -> Contents:
     )
 
 
+def terraform_downloads(env: Env, home: Path) -> Contents:
+    # relative_to raises when the cache is outside HOME, as for mise.
+    checks = nio_terraform_dir(env, home).relative_to(home)
+    # What nio writes there beside the downloads, named one by one, since a pattern such as *-backend would match a
+    # module's folder too, wherever it is: each root's backend init (<data directory>-backend/), which downloads
+    # nothing, and a state a data directory may hold. The .tfrc files are nio's own config, which it writes again.
+    held = sorted(path for path in (home / checks).iterdir() if path.is_dir()) if (home / checks).is_dir() else []
+    excludes = (
+        "*.tfrc",
+        *(str(checks / path.name) for path in held if path.name.endswith("-backend")),
+        *(str(checks / path.name / "terraform.tfstate") for path in held if (path / "terraform.tfstate").exists()),
+    )
+    folders = terraform_folders(env)
+    return Contents(
+        paths=(checks,),
+        excludes=excludes,
+        # A listed folder's own files only, not its subfolders': a module folder under it is listed when it's called.
+        is_key_file=lambda path: is_terraform_key_file(path) and (not folders or path.parent in folders),
+        marker_folder="terraform",
+        key_part=terraform_key_part,
+    )
+
+
 def installed_versions(installs: Path) -> tuple[str, ...]:
     """Each installed tool version, as "<tool> <version>". mise also links partial versions (java/21) to full ones;
     the links are left out, so a version a pin no longer names, and that prune should have deleted, stands out."""
@@ -176,10 +241,29 @@ def key_files(index: bytes, is_key_file: Callable[[Path], bool]) -> Iterator[tup
             yield path, meta.split()[1].decode()
 
 
-def cache_key(index: bytes, contents: Contents) -> str:
+def no_blobs(object_ids: Sequence[str]) -> Mapping[str, bytes]:
+    raise RuntimeError("this kind keys on each file's object ID, and reads no content")
+
+
+def key_parts(
+    files: Sequence[tuple[Path, str]], contents: Contents, blobs: Callable[[Sequence[str]], Mapping[str, bytes]]
+) -> list[tuple[Path, bytes]]:
+    """Each key file with what it adds to the key: its object ID, or the part of its content the kind keys on."""
+    if contents.key_part is None:
+        return [(path, object_id.encode()) for path, object_id in files]
+    read = blobs([object_id for _, object_id in files]) if files else {}
+    parts = [(path, contents.key_part(path, read[object_id])) for path, object_id in files]
+    return [(path, part) for path, part in parts if part]
+
+
+def cache_key(
+    index: bytes, contents: Contents, blobs: Callable[[Sequence[str]], Mapping[str, bytes]] = no_blobs
+) -> str:
+    """A hash of the key files as the index holds them. blobs reads their content, for a kind that keys on part of
+    it."""
     digest = hashlib.sha256()
-    for path, object_id in sorted(key_files(index, contents.is_key_file)):
-        digest.update(os.fsencode(path) + b"\0" + object_id.encode() + b"\0")
+    for path, part in sorted(key_parts(list(key_files(index, contents.is_key_file)), contents, blobs)):
+        digest.update(os.fsencode(path) + b"\0" + part + b"\0")
     return digest.hexdigest()[:32]
 
 
@@ -192,7 +276,7 @@ def location(url: str, repository: str, kind: str, env: Env) -> str:
     mise archives go under a hash of the mise version, the directory mise runs in and the tools a job installs, so
     jobs that install different tools keep separate archives, and latest only falls back to an archive of the same
     tools. uv archives go under the project, or the scope that names a list of them, so each keeps an archive of its
-    own.
+    own. terraform archives go under terraform/, and the scope, so that they never mix with sbt's.
     """
     match kind:
         case "mise":
@@ -200,6 +284,8 @@ def location(url: str, repository: str, kind: str, env: Env) -> str:
             parts = [url, repository, "mise-tools", tools_hash]
         case "uv":
             parts = [url, repository, "uv-v2", str(uv_project(env))]
+        case "terraform":
+            parts = [url, repository, "terraform", env.get("S3_CACHE_SCOPE", "")]
         case _:
             parts = [url, repository, env.get("S3_CACHE_SCOPE", "")]
     return "/".join(part.strip("/") for part in parts if part.strip("/") and part.strip("/") != ".")
@@ -325,6 +411,8 @@ class Effects:
     # `git ls-files --stage -z` in a workspace.
     index: Callable[[Path], bytes]
     clock: Callable[[], float]
+    # The content of each of these objects of a workspace's repository, by object ID.
+    blobs: Callable[[Path, Sequence[str]], Mapping[str, bytes]]
 
 
 def head_object_found(url: str, returncode: int, stderr: str) -> bool:
@@ -409,6 +497,36 @@ def git_index(workspace: Path) -> bytes:
     if listed.returncode != 0:
         raise RuntimeError(f"git ls-files failed: {listed.stderr.decode(errors='replace').strip()}")
     return listed.stdout
+
+
+def git_blobs(workspace: Path, object_ids: Sequence[str]) -> Mapping[str, bytes]:
+    """The content of each object, read with one `git cat-file --batch`."""
+    read = subprocess.run(
+        ["git", "-C", str(workspace), "cat-file", "--batch"],
+        input="".join(f"{object_id}\n" for object_id in dict.fromkeys(object_ids)).encode(),
+        check=False,
+        capture_output=True,
+        timeout=TIMEOUT_SECONDS,
+    )
+    if read.returncode != 0:
+        raise RuntimeError(f"git cat-file failed: {read.stderr.decode(errors='replace').strip()}")
+    return parse_batch(read.stdout)
+
+
+def parse_batch(output: bytes) -> dict[str, bytes]:
+    """`git cat-file --batch`'s output, by object ID: for each, "<id> <type> <size>", then the content and a newline,
+    or "<id> missing" for an object git doesn't have."""
+    blobs: dict[str, bytes] = {}
+    at = 0
+    while at < len(output):
+        header_end = output.index(b"\n", at)
+        object_id, kind, *size = output[at:header_end].decode().split()
+        if kind == "missing":
+            raise RuntimeError(f"git has no object {object_id}")
+        start = header_end + 1
+        blobs[object_id] = output[start : start + int(size[0])]
+        at = start + int(size[0]) + 1
+    return blobs
 
 
 # --- Restore and save ------------------------------------------------------------------------------------------------
@@ -542,6 +660,7 @@ KINDS: Final = {
     "sbt": Kind(sbt_dependencies, "sbt dependency cache", "sbt resolves everything"),
     "mise": Kind(mise_tools, "mise tools cache", "mise downloads its tools"),
     "uv": Kind(uv_packages, "uv cache", "uv downloads every package"),
+    "terraform": Kind(terraform_downloads, "Terraform cache", "terraform init downloads every provider and module"),
 }
 
 
@@ -574,7 +693,11 @@ def run(argv: Sequence[str], env: Env, home: Path, effects: Effects, out: Callab
         cache = Cache(
             home=home,
             base=location(url, env["GITHUB_REPOSITORY"].split("/")[-1], args.kind, env),
-            key=cache_key(effects.index(Path(env["GITHUB_WORKSPACE"])), contents),
+            key=cache_key(
+                effects.index(Path(env["GITHUB_WORKSPACE"])),
+                contents,
+                partial(effects.blobs, Path(env["GITHUB_WORKSPACE"])),
+            ),
             contents=contents,
             archive=archive,
         )
@@ -602,7 +725,7 @@ def run(argv: Sequence[str], env: Env, home: Path, effects: Effects, out: Callab
 
 
 def main() -> None:
-    effects = Effects(s3=AwsCli(), archiver=Tar(), index=git_index, clock=time.monotonic)
+    effects = Effects(s3=AwsCli(), archiver=Tar(), index=git_index, clock=time.monotonic, blobs=git_blobs)
     raise SystemExit(run(sys.argv[1:], os.environ, Path.home(), effects, print))
 
 
