@@ -69,9 +69,20 @@ function uvTarget(env = process.env) {
   return { scope, projects };
 }
 
+// What a cache-terraform step caches: the Terraform the folders working_directories lists init, a line each, as nio's
+// list-tf-folders prints a group's, under the scope that names them, or every folder of the repository, under the
+// optional scope. Returns the scope that keeps the archive apart, and the list s3_cache.py keys it on, or an error
+// when a list comes without its scope.
+function terraformTarget(env = process.env) {
+  const folders = input("working_directories", env);
+  const scope = input("scope", env);
+  if (folders && !scope) return { error: "working_directories needs a scope, the folder its archive is kept under" };
+  return { scope, folders };
+}
+
 // Runs s3_cache.py and returns the step's exit status. scope is the folder that keeps the job's archives apart: an
 // aggregate for sbt, the project or a scope of projects for uv. projects lists, a line each, the uv projects whose
-// locks key a scope's archive.
+// locks key a scope's archive, and folders the Terraform folders whose files key a terraform archive.
 function run(
   kind,
   mode,
@@ -83,13 +94,20 @@ function run(
     append = appendFileSync,
     fresh = false,
     projects = "",
+    folders = "",
   } = {},
 ) {
   if (mode === "restore") rememberRegion(env, append, log);
   const scriptEnv = mode === "save" ? withRestoredRegion(env) : env;
   const result = spawn("python3", [SCRIPT, mode, "--kind", kind, ...(fresh ? ["--fresh"] : [])], {
     stdio: "inherit",
-    env: { ...scriptEnv, S3_CACHE_URL: input("url", env), S3_CACHE_SCOPE: scope, S3_CACHE_UV_PROJECTS: projects },
+    env: {
+      ...scriptEnv,
+      S3_CACHE_URL: input("url", env),
+      S3_CACHE_SCOPE: scope,
+      S3_CACHE_UV_PROJECTS: projects,
+      S3_CACHE_TERRAFORM_FOLDERS: folders,
+    },
   });
   const failed = Boolean(result.error) || result.status !== 0;
   if (failed) {
@@ -105,4 +123,4 @@ function saveIfAsked(kind, scope, effects = {}) {
   return shouldSave(effects.env) ? run(kind, "save", scope, effects) : 0;
 }
 
-module.exports = { input, shouldSave, uvTarget, run, saveIfAsked };
+module.exports = { input, shouldSave, uvTarget, terraformTarget, run, saveIfAsked };

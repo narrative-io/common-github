@@ -8,7 +8,9 @@ most of the NAT's traffic (SC-87124); mise's tools were most of what was left (S
 - [`cache-sbt`](cache-sbt/action.yml): sbt's dependency caches (coursier, ivy, the sbt launcher).
 - [`setup-mise`](setup-mise/action.yml): `jdx/mise-action`, with mise and the tools it installs kept in S3.
 - [`cache-uv`](cache-uv/action.yml): uv's cache, the packages a project's `uv sync` downloads.
-- [`s3_cache.py`](s3_cache.py): the archive logic all three share, and [`s3-cache.js`](s3-cache.js), which the
+- [`cache-terraform`](cache-terraform/action.yml): what nio's Terraform checks download, the providers and each
+  folder's modules.
+- [`s3_cache.py`](s3_cache.py): the archive logic all four share, and [`s3-cache.js`](s3-cache.js), which the
   JavaScript actions start it with. Callers never run either directly.
 
 ## Configure
@@ -72,20 +74,54 @@ folder, so one archive holds them all:
     save: true
 ```
 
+A job that runs nio's Terraform checks, `lint-tf` among them, restores what their inits download, after mise's setup
+and before nio. Only the job that inits every folder of its scope saves. A job that runs one nio group's checks lists
+the folders they init, and the local modules those call, as `list-tf-folders` prints them, in `working_directories`,
+and names their archive with `scope`, as for uv. A repository whose jobs all init the same folders leaves both out,
+and its archive is keyed on every folder:
+
+```yaml
+- name: List the Terraform folders the group inits
+  id: tf
+  run: |
+    {
+      echo "folders<<EOF"
+      nio "$GROUP" list-tf-folders --quick --own
+      echo EOF
+    } >> "$GITHUB_OUTPUT"
+- name: Restore the Terraform cache
+  if: vars.TERRAFORM_CACHE != 'off' && steps.tf.outputs.folders != ''
+  uses: narrative-io/common-github/build-dependency-cache/cache-terraform@<full-40-char-sha> # vX.Y.Z
+  with:
+    url: ${{ vars.COMMON_GITHUB_BUILD_DEPENDENCY_CACHE }}
+    working_directories: ${{ steps.tf.outputs.folders }}
+    scope: quick-control-plane # the folder its archive is kept under
+    save: true # only in the job that runs lint-tf over every folder listed
+```
+
 ## How an archive works
 
 Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repository>/<prefix>/<key>.tar.zst`, with a
 `latest` file beside it naming the key `main` saved last.
 
-|                                    | sbt (`cache-sbt`)                                                             | mise (`setup-mise`)                                                         | uv (`cache-uv`)                                       |
-| ---------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Folders, under `HOME`              | `.cache/coursier`, `.ivy2/cache`, `.sbt/boot`, `.sbt/1.0/zinc`                | `.local/share/mise`, without `downloads/`                                   | `.cache/uv` (or `UV_CACHE_DIR`), without `builds-v0/` |
-| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv-v2/<working_directory>`, or `uv-v2/<scope>`       |
-| Key: a hash of these tracked files | every `*.sbt`; `*.scala` and `build.properties` under `project/`; `mise.toml` | every `mise.toml`, `.mise.toml`, `mise.lock` and `.tool-versions`           | the `uv.lock` of the project, or of each listed       |
-| Saves                              | from its post step, when the job ends with every step passed, if `save: true` | right after `mise-action` installs, after `mise prune --yes --tools`        | from its post step, as `cache-sbt`, if `save: true`   |
+|                                    | sbt (`cache-sbt`)                                                             | mise (`setup-mise`)                                                         | uv (`cache-uv`)                                       | Terraform (`cache-terraform`)                                                                                                |
+| ---------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Folders, under `HOME`              | `.cache/coursier`, `.ivy2/cache`, `.sbt/boot`, `.sbt/1.0/zinc`                | `.local/share/mise`, without `downloads/`                                   | `.cache/uv` (or `UV_CACHE_DIR`), without `builds-v0/` | `.cache/nio/terraform-checks` (or under `XDG_CACHE_HOME`), without each root's backend init, a state, or nio's `.tfrc` files |
+| Prefix                             | the optional `scope` input                                                    | `mise-tools/<hash of the mise version, working_directory and install_args>` | `uv-v2/<working_directory>`, or `uv-v2/<scope>`       | `terraform/<scope>`, the scope being optional without a list                                                                 |
+| Key: a hash of these tracked files | every `*.sbt`; `*.scala` and `build.properties` under `project/`; `mise.toml` | every `mise.toml`, `.mise.toml`, `mise.lock` and `.tool-versions`           | the `uv.lock` of the project, or of each listed       | every `.terraform.lock.hcl`, whole, and the `source` and `version` lines of every `*.tf`, of each listed folder              |
+| Saves                              | from its post step, when the job ends with every step passed, if `save: true` | right after `mise-action` installs, after `mise prune --yes --tools`        | from its post step, as `cache-sbt`, if `save: true`   | from its post step, as `cache-sbt`, if `save: true`                                                                          |
 
 - **The key** hashes each key file's object ID in git's index, not the file on disk, so a job that edits build files
   between restore and save, as `sbt-dependency-submission` does in `project/`, still saves under the key it restored.
+- **Terraform's key reads only what init downloads by.** A lock file decides the providers, and a module call's
+  `source` and `version` its module; the rest of a `.tf` file, and a `.tf` file without either, leave the key as it
+  is, so that only a change to what init fetches saves a new archive. With a list, only the listed folders' own files
+  count: `list-tf-folders` lists each local module a folder calls, wherever it is, since its own module calls decide
+  what the folder's init downloads too. The lines are matched, not parsed, so a
+  provider requirement's and the odd resource's `source` count too: they change as rarely. Terraform keeps no shared
+  module cache, so the archive holds each folder's data directory, which nio names after a hash of the folder's
+  absolute path. That path is `/opt/actions-runner/_work/<repository>/<repository>` on every runner, so the folders
+  match from one job to the next.
 - **Restore** takes the archive for the exact key, else the one `latest` names, and the tool fetches whatever changed
   since. A half-extracted archive is deleted, folders and all, rather than left looking complete.
 - **A runner downloads an archive once.** Runners take several jobs before they're replaced, and keep the unpacked
@@ -94,11 +130,13 @@ Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repos
   marker names asks nothing of S3, and one that falls back to the `latest` the marker names downloads nothing. A runner
   downloads again when the key changes and S3 has a newer archive, and after a failed extraction, which deletes every
   marker. The markers assume a runner's `HOME` serves one job at a time, as one runner per instance does.
-- **A uv job that saves a new key starts from an empty folder.** Every project's uv cache is the same `~/.cache/uv`, so
-  on a runner that has run other projects, the folder holds their packages too, and the archive would take them in.
+- **A uv or Terraform job that saves a new key starts from an empty folder.** Every project's uv cache is the same
+  `~/.cache/uv`, and every repository's Terraform checks share `~/.cache/nio/terraform-checks`, so on a runner that
+  has run other projects, the folder holds their packages, providers or modules too, and the archive would take them
+  in.
   When the job's key has no archive yet, which is when its save will pack one, the job deletes the folder and the uv
-  markers first, so its archive holds only what it restores and what its own `uv sync` downloads; the sbt and mise
-  markers stay, as their folders do. When the key is already saved, the job restores as any other.
+  markers first, so its archive holds only what it restores and what its own `uv sync` or `terraform init` downloads;
+  the other kinds' markers stay, as their folders do. When the key is already saved, the job restores as any other.
 - **Save** only acts on a push to `main`, and only for a key that has no archive yet; `latest` moves only after the
   upload. Archives expire with the bucket's lifecycle rule, and the next push to `main` saves the key again.
 - **Failures only warn, except a missing URL.** A restore or save that fails, because S3 can't be reached or an archive
@@ -109,12 +147,12 @@ Each call archives one kind of cache, as `zstd`-compressed tar, at `<url>/<repos
   took, then what the folders hold on disk. The step's log breaks it down per folder in a collapsed group and, for
   mise, lists the installed versions. Compare `main`'s saves over time to see whether an archive grows.
 
-### Why `cache-sbt` and `cache-uv` are JavaScript and `setup-mise` is composite
+### Why `cache-sbt`, `cache-uv` and `cache-terraform` are JavaScript and `setup-mise` is composite
 
-`cache-sbt` and `cache-uv` are JavaScript actions only to get a post step, which saves when the job ends, after the
-build or `uv sync` has fetched everything, as `actions/cache` does. Composite actions can't have one, and without it
-every workflow would need a second step, placed last, to save. Their scripts only start `s3_cache.py`, through
-`s3-cache.js`.
+`cache-sbt`, `cache-uv` and `cache-terraform` are JavaScript actions only to get a post step, which saves when the job
+ends, after the build, `uv sync` or `terraform init` has fetched everything, as `actions/cache` does. Composite actions
+can't have one, and without it every workflow would need a second step, placed last, to save. Their scripts only start
+`s3_cache.py`, through `s3-cache.js`.
 
 The save then runs after the post steps of any action placed below the cache step. `configure-aws-credentials` sets
 `AWS_REGION` and `AWS_DEFAULT_REGION` to empty strings in its post step, and the aws CLI takes an empty region as the
@@ -132,10 +170,15 @@ checkout of this repository the runner made for the action.
 
 ### What's trusted
 
-`mise-action` checks the restored mise binary against mise's signed checksums before running it. Nothing checks the
-tools, the jars or the packages. Only a push to `main` saves, but that's the actions' own check, not a permission:
-every job on the runner fleet can write the prefix, so an archive is only as trusted as everything that runs on the
-runners, pull requests included. GitHub's cache, by contrast, is scoped by branch.
+`mise-action` checks the restored mise binary against mise's signed checksums before running it, and Terraform checks
+a restored provider against the folder's lock file, when the lock file lists it: a provider that matches none of its
+checksums fails `terraform init`. nio's checks init with `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true`, which
+changes nothing there, but lets a folder without a lock file take the cached provider unchecked rather than download
+it, so that its check runs offline. Nothing checks the tools, the jars, the packages, the providers of a folder
+without a lock file, or the modules, which Terraform never checksums. Only a push to `main` saves, but that's the
+actions' own check, not a permission: every job on the runner fleet can write the prefix, so an archive is only as
+trusted as everything that runs on the runners, pull requests included. GitHub's cache, by contrast, is scoped by
+branch.
 
 ## Test
 
