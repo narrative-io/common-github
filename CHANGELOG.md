@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/narrative-io/common-github/compare/v1.3.0...v1.4.0) (2026-12-09)
+
+
+### Features
+
+* **build-dependency-cache:** cache nio's Terraform providers and modules in S3 (SC-90874) ([#30](https://github.com/narrative-io/common-github/issues/30)) ([3152048](https://github.com/narrative-io/common-github/commit/31520489ebe5f7cd6061382b9560568852676c45))
+
 ## [1.3.0](https://github.com/narrative-io/common-github/compare/v1.2.3...v1.3.0) (2026-12-08)
 
 
