@@ -66,8 +66,10 @@ class Contents:
 
 
 def is_sbt_build_file(path: Path) -> bool:
+    """version.sbt is left out: sbt-release rewrites it on every release, twice, yet it holds only the version, which
+    changes no dependency, so keying on it would save a new archive per release and leave pull requests none."""
     return (
-        path.name.endswith(".sbt")
+        (path.name.endswith(".sbt") and path.name != "version.sbt")
         or path == Path("mise.toml")
         or ("project" in path.parts[:-1] and (path.name.endswith(".scala") or path.name == "build.properties"))
     )

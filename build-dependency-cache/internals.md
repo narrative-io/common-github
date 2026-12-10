@@ -13,7 +13,8 @@ Folders are under `HOME`.
 
 - **sbt**: `.cache/coursier`, `.ivy2/cache`, `.sbt/boot` and `.sbt/1.0/zinc`.
   - Prefix: the `scope` input, if any.
-  - Key: every `*.sbt`, and `*.scala` and `build.properties` under `project/`, and `mise.toml`.
+  - Key: every `*.sbt` but `version.sbt`, and `*.scala` and `build.properties` under `project/`, and `mise.toml`.
+    `version.sbt` holds only the version sbt-release writes on each release, which changes no dependency.
   - Saves when the job ends with every step passed, if `save: true`.
 - **mise**: `.local/share/mise`, without `downloads/`.
   - Prefix: `mise-tools/<hash of the mise version, working_directory and install_args>`.
