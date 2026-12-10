@@ -18,6 +18,8 @@ from s3_cache import Effects, InS3, Nowhere, OnRunner
     [
         ("build.sbt", True),
         ("aggregate/module.sbt", True),
+        ("version.sbt", False),
+        ("aggregate/version.sbt", False),
         ("mise.toml", True),
         ("project/Dependencies.scala", True),
         ("project/build.properties", True),
@@ -248,6 +250,13 @@ def test_the_key_ignores_order_and_other_files_but_not_content() -> None:
     assert s3_cache.cache_key(index({"project/build.properties": "c3", "build.sbt": "a1", "x.md": "d4"}), sbt) == key
     assert s3_cache.cache_key(index({"build.sbt": "a2", "project/build.properties": "c3"}), sbt) != key
     assert len(key) == 32
+
+
+def test_a_release_rewriting_version_sbt_keeps_the_sbt_key() -> None:
+    sbt = s3_cache.sbt_dependencies({}, HOME)
+    key = s3_cache.cache_key(index({"build.sbt": "a1", "version.sbt": "v1"}), sbt)
+    assert s3_cache.cache_key(index({"build.sbt": "a1", "version.sbt": "v2"}), sbt) == key
+    assert s3_cache.cache_key(index({"build.sbt": "a2", "version.sbt": "v2"}), sbt) != key
 
 
 def test_sbt_archives_live_under_the_repository_and_scope() -> None:
