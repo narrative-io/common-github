@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1](https://github.com/narrative-io/common-github/compare/v1.5.0...v1.5.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **build-dependency-cache:** leave version.sbt out of the sbt cache key, so a release saves no new archive (SC-88508) ([#34](https://github.com/narrative-io/common-github/issues/34)) ([757feec](https://github.com/narrative-io/common-github/commit/757feeca8ff61c5834c6a65b09c49459776cafcf))
+
 ## [1.5.0](https://github.com/narrative-io/common-github/compare/v1.4.0...v1.5.0) (2026-12-10)
 
 
