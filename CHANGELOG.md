@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/narrative-io/common-github/compare/v1.4.0...v1.5.0) (2026-12-10)
+
+
+### Features
+
+* **ci-github-app-git:** let git read narrative-io's private repositories with a CI GitHub App token (SC-92669) ([#31](https://github.com/narrative-io/common-github/issues/31)) ([2ec71f7](https://github.com/narrative-io/common-github/commit/2ec71f733680420430f88ee62e0c41a881b19847))
+
 ## [1.4.0](https://github.com/narrative-io/common-github/compare/v1.3.0...v1.4.0) (2026-12-09)
 
 
