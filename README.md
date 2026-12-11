@@ -14,6 +14,8 @@ Every repository is now backed up centrally by
   GitHub's cache: `cache-sbt`, `setup-mise`, `cache-uv` and `cache-terraform`.
 - [`ci-github-app-git/`](ci-github-app-git/README.md): lets git read narrative-io's private repositories, such as
   Terraform's git modules, with a token from the CI GitHub App.
+- [`zizmor/`](zizmor/README.md): checks a repository's GitHub workflows and actions with zizmor, the same way in
+  every repository.
 
 ## Releases
 

@@ -1,26 +1,37 @@
-name: GitHub Actions Security Analysis with zizmor 🌈
+name: zizmor
+
+# Checks this repository's workflows and actions with its own zizmor action, from the commit that runs, so that a pull
+# request that changes the action checks it on itself before any repository pins it.
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["**"]
 
 permissions: {}
 
+concurrency:
+  # On main every commit gets its own group, so no main run is cancelled; elsewhere a new push cancels the run it
+  # superseded.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   zizmor:
-    name: Run zizmor 🌈
+    name: zizmor
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      security-events: write # Required for upload-sarif (used by zizmor-action) to upload SARIF files.
-      contents: read         # Only needed for private repos. Needed to clone the repo.
-      actions: read          # Only needed for private repos. Needed for upload-sarif to read workflow run info.
+      contents: read
+      # The repository is public, so code scanning takes the findings into the Security tab.
+      security-events: write
+      # For upload-sarif to read the run.
+      actions: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Run zizmor 🌈
-        uses: zizmorcore/zizmor-action@6fc4b006235f201fdab3722e17240ab420d580e5 # v0.6.1
+      - uses: $/zizmor
+        with:
+          version: 1.33.1
+          advanced-security: "true"

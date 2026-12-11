@@ -1,8 +1,10 @@
-# Keeps the SHA-pinned actions in .github/workflows fresh.
+# Keeps the SHA-pinned actions fresh: those of .github/workflows, and those the composite actions here call.
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /zizmor
     schedule:
       interval: weekly
     cooldown:
