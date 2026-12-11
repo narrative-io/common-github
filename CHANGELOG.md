@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/narrative-io/common-github/compare/v1.5.1...v1.6.0) (2026-12-11)
+
+
+### Features
+
+* **zizmor:** a zizmor action every repository runs, so that its pin and settings move in one place (SC-93227) ([#36](https://github.com/narrative-io/common-github/issues/36)) ([4d909b1](https://github.com/narrative-io/common-github/commit/4d909b1aee2df38af44df0886eca6314453b7a16))
+
 ## [1.5.1](https://github.com/narrative-io/common-github/compare/v1.5.0...v1.5.1) (2026-12-10)
 
 
