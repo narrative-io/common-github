@@ -10,19 +10,20 @@ Every repository is now backed up centrally by
 
 ## Contents
 
-- [`build-dependency-cache/`](build-dependency-cache/README.md): actions that keep CI's caches in S3 instead of
-  GitHub's cache: `cache-sbt`, `setup-mise`, `cache-uv` and `cache-terraform`.
-- [`ci-github-app-git/`](ci-github-app-git/README.md): lets git read narrative-io's private repositories, such as
-  Terraform's git modules, with a token from the CI GitHub App.
 - [`zizmor/`](zizmor/README.md): checks a repository's GitHub workflows and actions with zizmor, the same way in
   every repository.
+
+The build dependency caches (`build-dependency-cache/`) and `ci-github-app-git/` moved to
+[narrative-devtools' `github-actions/`](https://github.com/narrative-io/narrative-devtools/tree/main/github-actions)
+(SC-93227): only the backend-core repositories use them. A workflow that still pins them here keeps working, as its
+SHA still names them; move it to narrative-devtools' copy.
 
 ## Releases
 
 Consumers pin the actions and reusable workflows here to a full commit SHA with the version in a trailing comment:
 
 ```yaml
-uses: narrative-io/common-github/build-dependency-cache/cache-sbt@<full-40-char-sha> # v1.2.0
+uses: narrative-io/common-github/zizmor@<full-40-char-sha> # v1.2.0
 uses: narrative-io/common-github/.github/workflows/<workflow>.yml@<full-40-char-sha> # v1.0.0
 ```
 
