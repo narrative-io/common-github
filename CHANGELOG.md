@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/narrative-io/common-github/compare/v1.6.0...v2.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* build-dependency-cache/* and ci-github-app-git are no longer in common-github; use narrative-io/narrative-devtools/github-actions/build-dependency-cache/* and github-actions/ci-github-app-git.
+
+### Features
+
+* remove build-dependency-cache and ci-github-app-git, which moved to narrative-devtools (SC-93227) ([#37](https://github.com/narrative-io/common-github/issues/37)) ([1e92808](https://github.com/narrative-io/common-github/commit/1e928081ace11839afbe8712d22fd5c228dba927))
+
 ## [1.6.0](https://github.com/narrative-io/common-github/compare/v1.5.1...v1.6.0) (2026-12-11)
 
 
